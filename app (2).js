@@ -226,25 +226,47 @@
     return v.url;
   }
 
-  /* ---------- player: vidmoly m3u8 via hls.js, YouTube API, iframe fallback ---------- */
-  var QUAL = { mode: null, levels: [], hls: null };
+  /* ---------- player: iframe first, hls upgrade if the playlist loads ---------- */
+  var QUAL = { mode: null, levels: [], levelsMeta: [], hls: null };
+  var HLS_CDN = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
 
   function loadScript(src) {
     return new Promise(function (res, rej) {
+      if (window.Hls) return res();
       var s = document.createElement('script');
       s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s);
     });
   }
-
-  function vmId(url) {
-    var m = String(url || '').match(/embed-([A-Za-z0-9]+)\.html/);
-    return m ? m[1] : '';
+  function vmId(url) { var m = String(url || '').match(/embed-([A-Za-z0-9]+)\.html/); return m ? m[1] : ''; }
+  function setControls(show) {
+    ['sbar', 'qbar', 'qnote'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.style.display = show ? '' : 'none';
+    });
   }
+  function overlay(msg, withRetry, part) {
+    var w = document.getElementById('pwrap'); if (!w) return null;
+    var o = document.getElementById('pov');
+    if (!o) { o = document.createElement('div'); o.id = 'pov'; w.appendChild(o); }
+    o.className = 'pov';
+    o.innerHTML = '<span class="spinner"></span><span>' + esc(msg) + '</span>' +
+      (withRetry ? '<button class="retry" id="pretry">جرّب تاني</button>' : '');
+    if (withRetry) {
+      document.getElementById('pretry').onclick = function () {
+        var f = document.getElementById('pframe');
+        if (f && part) f.src = embed(part) + (embed(part).indexOf('?') > -1 ? '&' : '?') + 'r=' + Date.now();
+        overlay('بنجهّز الفيديو…', false, part);
+        setTimeout(function () { var x = document.getElementById('pov'); if (x) x.remove(); }, 6000);
+      };
+    }
+    return o;
+  }
+  function clearOverlay() { var o = document.getElementById('pov'); if (o) o.remove(); }
 
   function resolveVm(url) {
     var id = vmId(url);
     if (!id) return Promise.resolve(null);
-    return fetch('https://vidmoly.biz/embed-' + id + '.html', { mode: 'cors', credentials: 'omit' })
+    return fetch('https://vidmoly.biz/embed-' + id + '.html', { credentials: 'omit' })
       .then(function (r) { return r.ok ? r.text() : null; })
       .then(function (t) {
         if (!t) return null;
@@ -254,89 +276,95 @@
       .catch(function () { return null; });
   }
 
-  function iframeFallback(part) {
+  function mountPlayer(part) {
+    QUAL = { mode: null, levels: [], levelsMeta: [], hls: null };
     var w = document.getElementById('pwrap');
     if (!w) return;
+    if (part.kind === 'yt') { ytPlayer(part); return; }
+    if (part.kind !== 'vm') { plainIframe(part); return; }
+
+    // 1) the iframe goes up immediately: it is the path that always loads
     w.innerHTML = '<iframe id="pframe" src="' + esc(embed(part)) + '" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>';
-    QUAL.mode = null;
-    renderSpeed();
-    Array.prototype.forEach.call(document.querySelectorAll('.qbtn'), function (b) { b.disabled = true; });
-    var n = document.getElementById('qnote');
-    if (n) n.textContent = 'المشغّل الخارجي (vidmoly) مش بيسمح بالتحكم في الجودة من موقعنا، فالفيديو بيلعب من عندهم زي ما هو — من غير أي قص أو تعديل.';
+    setControls(false);
+    overlay('بنجهّز الفيديو…', false, part);
+    setTimeout(function () { if (QUAL.mode === null) clearOverlay(); }, 3500);
+
+    // 2) hls may take over, but only if the playlist really loads, inside 4s
+    var decided = false;
+    var budget = setTimeout(function () { decided = true; }, 4000);
+    resolveVm(part.url).then(function (m3u8) {
+      if (!m3u8 || decided) return null;
+      return loadScript(HLS_CDN).then(function () {
+        if (decided || !window.Hls || !window.Hls.isSupported()) return null;
+        return fetch(m3u8).then(function (r) { return r.ok ? r.text() : null; })
+          .then(function (txt) {
+            if (!txt || txt.indexOf('#EXTM3U') !== 0 || decided) return null;
+            decided = true; clearTimeout(budget);
+            upgradeToHls(m3u8, part);
+          });
+      });
+    }).catch(function () { decided = true; });
   }
 
-  function mountPlayer(part) {
-    QUAL = { mode: null, levels: [], hls: null };
-    if (part.kind === 'yt') { ytPlayer(part); return; }
-    if (part.kind !== 'vm') { iframeFallback(part); return; }
-    var w = document.getElementById('pwrap');
-    resolveVm(part.url).then(function (m3u8) {
-      if (!m3u8) { iframeFallback(part); return; }
-      loadScript('https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js').then(function () {
-        if (!window.Hls || !window.Hls.isSupported()) { iframeFallback(part); return; }
-        var v = document.createElement('video');
-        v.id = 'pv'; v.controls = true; v.playsInline = true; v.setAttribute('playsinline', '');
-        v.style.width = '100%'; v.style.height = '100%'; v.style.background = '#000';
-        w.innerHTML = ''; w.appendChild(v);
-        var hls = new window.Hls({ startLevel: -1 });
-        QUAL.hls = hls; QUAL.mode = 'hls';
-        hls.loadSource(m3u8);
-        hls.attachMedia(v);
-        renderSpeed();
-        v.playbackRate = PREFS.rate;
-        v.addEventListener('loadedmetadata', function () {
-          var lv = (QUAL.levelsMeta || [])[QUAL.hls && QUAL.hls.currentLevel >= 0 ? QUAL.hls.currentLevel : 0];
-          showTotal(lv && lv.bitrate, v.duration);
-        });
-        hls.on(window.Hls.Events.MANIFEST_PARSED, function (e, data) {
-          var lv = (data.levels || []).map(function (l, i) { return { i: i, height: l.height, bitrate: l.bitrate }; })
-            .filter(function (l) { return l.height; })
-            .sort(function (a, b) { return a.height - b.height; });
-          QUAL.levelsMeta = lv;
-          QUAL.levels = lv.map(function (l) { return l.height; });
-          if (lv.length) { hls.startLevel = 0; hls.currentLevel = 0; }
-          var n = document.getElementById('qnote');
-          if (n) n.textContent = 'من المصدر الأصلي. الجودات المتاحة من vidmoly: ' + QUAL.levels.join(' / ') + 'p' +
-            (QUAL.levels[0] > 144 ? ' — مفيش أقل من ' + QUAL.levels[0] + 'p عندهم، فالبداية على ' + QUAL.levels[0] + 'p' : '') +
-            ' · الزرار بيختار أقرب جودة متاحة';
-          showEstimate(lv[0]);
-          Array.prototype.forEach.call(document.querySelectorAll('.qbtn'), function (b) {
-            b.disabled = !QUAL.levels.length;
-            b.classList.toggle('on', +b.getAttribute('data-q') === nearestLabel(lv[0].height));
-          });
-        });
-        hls.on(window.Hls.Events.ERROR, function (e, d) {
-          if (d && d.fatal) { iframeFallback(part); }
-        });
-      }).catch(function () { iframeFallback(part); });
+  function upgradeToHls(m3u8, part) {
+    var w = document.getElementById('pwrap'); if (!w) return;
+    var v = document.createElement('video');
+    v.id = 'pv'; v.controls = true; v.playsInline = true; v.setAttribute('playsinline', '');
+    v.preload = 'metadata';
+    v.style.width = '100%'; v.style.height = '100%'; v.style.background = '#000';
+    w.innerHTML = ''; w.appendChild(v);
+    var hls = new window.Hls({ startLevel: -1, maxBufferLength: 20, maxMaxBufferLength: 40 });
+    QUAL.hls = hls; QUAL.mode = 'hls';
+    hls.loadSource(m3u8); hls.attachMedia(v);
+    v.playbackRate = PREFS.rate;
+    hls.on(window.Hls.Events.MANIFEST_PARSED, function (e, data) {
+      var lv = (data.levels || []).map(function (l, i) { return { i: i, height: l.height, bitrate: l.bitrate }; })
+        .filter(function (l) { return l.height; }).sort(function (a, b) { return a.height - b.height; });
+      QUAL.levelsMeta = lv; QUAL.levels = lv.map(function (l) { return l.height; });
+      if (lv.length) { hls.startLevel = 0; hls.currentLevel = 0; }
+      setControls(true);
+      renderSpeed();
+      var n = document.getElementById('qnote');
+      if (n) n.textContent = 'من المصدر الأصلي. الجودات المتاحة: ' + QUAL.levels.join(' / ') + 'p' +
+        (QUAL.levels[0] > 144 ? ' — مفيش أقل من ' + QUAL.levels[0] + 'p' : '');
+      showEstimate(lv[0]);
+      Array.prototype.forEach.call(document.querySelectorAll('.qbtn'), function (b) {
+        b.disabled = !QUAL.levels.length;
+        b.classList.toggle('on', +b.getAttribute('data-q') === nearestLabel(lv[0].height));
+      });
+      v.addEventListener('loadedmetadata', function () { showTotal(lv[0] && lv[0].bitrate, v.duration); });
+    });
+    hls.on(window.Hls.Events.ERROR, function (e, d) {
+      if (d && d.fatal) { plainIframe(part); }
     });
   }
 
+  function plainIframe(part) {
+    var w = document.getElementById('pwrap'); if (!w) return;
+    QUAL.mode = null;
+    w.innerHTML = '<iframe id="pframe" src="' + esc(embed(part)) + '" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>';
+    setControls(false);
+    clearOverlay();
+  }
+
   function ytPlayer(part) {
-    var w = document.getElementById('pwrap');
+    var w = document.getElementById('pwrap'); if (!w) return;
     w.innerHTML = '<iframe id="pframe" src="' + esc(embed(part)) + '" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe>';
     QUAL.mode = 'yt';
+    setControls(true);
     renderSpeed();
-    var ready = function () {
-      try {
-        YT_PLAYER = new window.YT.Player('pframe', { events: { onReady: function () { YT_READY = true; } } });
-      } catch (e) {}
-    };
+    var ready = function () { try { YT_PLAYER = new window.YT.Player('pframe', { events: { onReady: function () { YT_READY = true; } } }); } catch (e) {} };
     if (window.YT && window.YT.Player) ready();
     else if (!window.__ytApi) {
       window.__ytApi = true;
-      var s = document.createElement('script');
-      s.src = 'https://www.youtube.com/iframe_api';
-      document.head.appendChild(s);
-      window.onYouTubeIframeAPIReady = ready;
+      var s = document.createElement('script'); s.src = 'https://www.youtube.com/iframe_api';
+      document.head.appendChild(s); window.onYouTubeIframeAPIReady = ready;
     } else setTimeout(ready, 400);
   }
 
-
   var RATES = [0.75, 1, 1.25, 1.5, 2, 2.5, 3];
   function renderSpeed() {
-    var box = document.getElementById('sbar');
-    if (!box) return;
+    var box = document.getElementById('sbar'); if (!box) return;
     box.innerHTML = '<span class="lab">السرعة</span>' + RATES.map(function (r) {
       return '<button class="sbtn' + (PREFS.rate === r ? ' on' : '') + '" data-r="' + r + '">' + r + '×</button>';
     }).join('') + '<span class="total" id="total"></span>';
@@ -345,47 +373,36 @@
         PREFS.rate = parseFloat(b.getAttribute('data-r')); savePrefs();
         var v = document.getElementById('pv');
         if (v) { v.playbackRate = PREFS.rate; try { v.preservesPitch = true; v.mozPreservesPitch = true; } catch (e) {} }
+        if (QUAL.mode === 'yt' && YT_PLAYER && YT_READY) { try { YT_PLAYER.setPlaybackRate(PREFS.rate, true); } catch (e) {} }
         Array.prototype.forEach.call(box.querySelectorAll('[data-r]'), function (x) { x.classList.remove('on'); });
         b.classList.add('on');
       };
     });
   }
   function showTotal(bitrate, duration) {
-    var t = document.getElementById('total');
-    if (!t) return;
+    var t = document.getElementById('total'); if (!t) return;
     if (!bitrate || !duration) { t.textContent = ''; return; }
-    var mb = bitrate * duration / 8 / 1048576;
-    t.textContent = 'الفيديو كله ≈ ' + mb.toFixed(0) + ' ميجا على ' + Math.round(bitrate / 1000) + ' kbps';
+    t.textContent = 'الفيديو كله ≈ ' + (bitrate * duration / 8 / 1048576).toFixed(0) + ' ميجا على ' + Math.round(bitrate / 1000) + ' kbps';
   }
-
-  function nearestLabel(h) {
-    return LEVELS.reduce(function (a, b) { return Math.abs(b.p - h) < Math.abs(a.p - h) ? b : a; }).p;
-  }
-
+  function nearestLabel(h) { return LEVELS.reduce(function (a, b) { return Math.abs(b.p - h) < Math.abs(a.p - h) ? b : a; }).p; }
   function showEstimate(lv) {
-    var d = document.getElementById('dest');
-    if (!d || !lv) return;
+    var d = document.getElementById('dest'); if (!d || !lv) return;
     if (lv.bitrate) {
-      var mbmin = lv.bitrate * 60 / 8 / 1048576;
-      d.textContent = lv.height + 'p · ≈ ' + mbmin.toFixed(1) + ' ميجا/دقيقة · ' + (mbmin * 60).toFixed(0) + ' ميجا/ساعة';
+      var m = lv.bitrate * 60 / 8 / 1048576;
+      d.textContent = lv.height + 'p · ≈ ' + m.toFixed(1) + ' ميجا/دقيقة · ' + (m * 60).toFixed(0) + ' ميجا/ساعة';
     } else { d.textContent = lv.height + 'p'; }
   }
-
   function setQuality(L) {
-    var note = document.getElementById('qnote');
     if (QUAL.mode === 'yt') {
-      if (!YT_PLAYER || !YT_READY) { if (note) note.textContent = 'بيتم تحميل مشغل يوتيوب…'; return; }
-      YT_PLAYER.setPlaybackQuality(L.yt);
-      if (note) note.textContent = 'يوتيوب بيختار أقرب جودة متاحة (المطلوب ' + L.p + 'p) · التقدير تقريبي';
+      if (YT_PLAYER && YT_READY) YT_PLAYER.setPlaybackQuality(L.yt);
       return;
     }
-    if (QUAL.mode === 'hls' && QUAL.hls && QUAL.levels.length) {
-      var meta = (QUAL.levelsMeta || []).reduce(function (a, b) { return Math.abs(b.height - L.p) < Math.abs(a.height - L.p) ? b : a; });
+    if (QUAL.mode === 'hls' && QUAL.hls && QUAL.levelsMeta.length) {
+      var meta = QUAL.levelsMeta.reduce(function (a, b) { return Math.abs(b.height - L.p) < Math.abs(a.height - L.p) ? b : a; });
       QUAL.hls.currentLevel = meta.i;
       showEstimate(meta);
       var vv = document.getElementById('pv');
       if (vv && vv.duration) showTotal(meta.bitrate, vv.duration);
-      if (note) note.textContent = 'الجودة الحالية ' + meta.height + 'p من المصدر الأصلي · التقدير من معدل البِت الفعلي';
     }
   }
 
